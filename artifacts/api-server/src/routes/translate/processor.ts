@@ -43,8 +43,8 @@ if (ytDlpBinDir && !process.env.PATH?.includes(ytDlpBinDir)) {
 }
 
 const SEGMENT_DURATION = 60;
-const MIN_ATEMPO = 1.0;   // never slow down TTS below natural speed
-const MAX_ATEMPO = 2.0;
+const MIN_ATEMPO = 1.0;
+const MAX_ATEMPO = 2.1;   // ← رُفع إلى 2.1
 
 // ── Arabic number-to-words conversion ──────────────────────────────────────
 function numberToArabicWords(n: number): string {
@@ -78,7 +78,6 @@ function prepareTextForTTS(text: string): string {
       }
       return match;
     })
-    // Remove characters that confuse TTS (parentheses, brackets)
     .replace(/[()[\]{}]/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
@@ -95,7 +94,6 @@ const openai = new OpenAI({
 });
 
 // ── Per-sentence audio file paths ──────────────────────────────────────────────
-// Maps jobId → (sentenceIdx → absoluteFilePath)
 const sentenceAudioMap = new Map<string, Map<number, string>>();
 
 export function getSentenceAudioPath(jobId: string, idx: number): string | undefined {
@@ -271,9 +269,18 @@ async function getAudioDuration(audioPath: string): Promise<number> {
 
 async function applyAtempo(inputPath: string, rate: number, outputPath: string): Promise<void> {
   const clamped = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rate));
+  // ffmpeg atempo filter supports 0.5–100.0 per filter, chain two if >2.0
+  let filterStr: string;
+  if (clamped > 2.0) {
+    // e.g. 2.1 → atempo=1.449,atempo=1.449  (√2.1 ≈ 1.449)
+    const half = Math.sqrt(clamped);
+    filterStr = `atempo=${half.toFixed(4)},atempo=${half.toFixed(4)}`;
+  } else {
+    filterStr = `atempo=${clamped.toFixed(4)}`;
+  }
   await execFileAsync("ffmpeg", [
     "-i", inputPath,
-    "-filter:a", `atempo=${clamped.toFixed(4)}`,
+    "-filter:a", filterStr,
     "-y", outputPath,
   ], { timeout: 30_000 });
 }
@@ -408,10 +415,115 @@ export async function getVideoInfo(videoUrl: string): Promise<{ title: string | 
   }
 }
 
-// ── NEW: Parallel per-sentence processing ─────────────────────────────────────
-// Each sentence is translated + TTS'd in PARALLEL via Promise.all.
-// Each sentence gets its own audio file (no concatenation).
-// Sentence audio files are served via /api/translate/sentence-audio/:jobId/:idx
+// ── Process a single sentence (translate + TTS + atempo) ─────────────────────
+async function processSentence(
+  jobId: string,
+  ws: WhisperSentence,
+  i: number,
+  totalCount: number,
+  voice: string,
+  translationEngine: TranslationEngine,
+  tmpDir: string,
+  perSentenceMap: Map<number, string>,
+  completedCountRef: { value: number }
+): Promise<void> {
+  try {
+    // Mark as translating
+    const j1 = getJob(jobId);
+    if (j1?.sentences) {
+      j1.sentences[i] = { ...j1.sentences[i], sentenceStatus: "translating" };
+      updateJob(jobId, { sentences: [...j1.sentences] });
+    }
+
+    const arabicText = await translateText(ws.text, translationEngine, jobId);
+
+    // Mark as TTS
+    const j2 = getJob(jobId);
+    if (j2?.sentences) {
+      j2.sentences[i] = { ...j2.sentences[i], arabicText, sentenceStatus: "tts" };
+      updateJob(jobId, { sentences: [...j2.sentences] });
+    }
+
+    const ttsRaw   = join(tmpDir, `${jobId}-s${i}-raw.mp3`);
+    const ttsFinal = join(tmpDir, `${jobId}-s${i}-final.mp3`);
+
+    const ttsText = prepareTextForTTS(arabicText);
+
+    // TTS with up to 3 retries
+    let ttsOk = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await synthesizeEdgeTTS(ttsText, voice, 1.0, ttsRaw);
+        if (existsSync(ttsRaw)) { ttsOk = true; break; }
+      } catch (ttsErr: any) {
+        logger.warn({ jobId, i, attempt, err: ttsErr?.message }, "TTS attempt failed");
+        if (attempt < 2) await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));
+      }
+    }
+    if (!ttsOk) throw new Error("فشل توليد الصوت بعد 3 محاولات");
+
+    const ttsDuration      = await getAudioDuration(ttsRaw);
+    if (ttsDuration <= 0) throw new Error("ملف الصوت فارغ");
+
+    const originalDuration = Math.max(0.1, ws.end - ws.start);
+    const rawAtempo        = ttsDuration / originalDuration;
+    const clampedAtempo    = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo));
+
+    logger.info({ jobId, i, originalDuration, ttsDuration, rawAtempo, clampedAtempo }, "Sentence atempo");
+
+    let usedPath = ttsRaw;
+    if (clampedAtempo > 1.04) {
+      try {
+        await applyAtempo(ttsRaw, clampedAtempo, ttsFinal);
+        if (existsSync(ttsFinal)) {
+          usedPath = ttsFinal;
+          try { await unlink(ttsRaw); } catch {}
+        }
+      } catch (atempoErr: any) {
+        logger.warn({ jobId, i, err: atempoErr?.message }, "atempo failed, using raw");
+      }
+    }
+
+    const finalDuration = await getAudioDuration(usedPath);
+    perSentenceMap.set(i, usedPath);
+    completedCountRef.value++;
+
+    // Mark sentence as completed
+    const j3 = getJob(jobId);
+    if (j3?.sentences) {
+      j3.sentences[i] = {
+        videoStart:      ws.start,
+        videoEnd:        ws.end,
+        arabicText,
+        audioStart:      0,
+        audioEnd:        finalDuration,
+        audioUrl:        `/api/translate/sentence-audio/${jobId}/${i}`,
+        audioDuration:   finalDuration,
+        sentenceStatus:  "completed",
+        originalDuration,
+        ttsDuration,
+        speedRatio:      clampedAtempo,
+      };
+      updateJob(jobId, {
+        sentences: [...j3.sentences],
+        progress:  `✅ ${completedCountRef.value}/${totalCount} جملة جاهزة`,
+      });
+    }
+
+  } catch (err: any) {
+    logger.warn({ jobId, i, err: err?.message }, "Sentence failed");
+    const j = getJob(jobId);
+    if (j?.sentences) {
+      j.sentences[i] = { ...j.sentences[i], sentenceStatus: "failed" };
+      updateJob(jobId, { sentences: [...j.sentences] });
+    }
+  }
+}
+
+// ── Main segment processor ──────────────────────────────────────────────────
+// Sentences are split into two halves. Both halves are processed fully in
+// parallel (Promise.all on the entire set), but we track them as two groups
+// for progress reporting. Audio files are served individually.
 export async function processVideoSegment(options: ProcessOptions): Promise<void> {
   const {
     jobId,
@@ -459,117 +571,57 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
 
     // ── Step 3: تهيئة الجمل بحالة pending ──────────────────────────────────
     const pendingSentences: StoredSentence[] = whisperSentences.map(ws => ({
-      videoStart: ws.start,
-      videoEnd: ws.end,
-      arabicText: "",
-      audioStart: 0,
-      audioEnd: 0,
-      audioUrl: undefined,
-      audioDuration: undefined,
-      sentenceStatus: "pending" as const,
+      videoStart:      ws.start,
+      videoEnd:        ws.end,
+      arabicText:      "",
+      audioStart:      0,
+      audioEnd:        0,
+      audioUrl:        undefined,
+      audioDuration:   undefined,
+      sentenceStatus:  "pending" as const,
+      originalDuration: Math.max(0.1, ws.end - ws.start),
+      ttsDuration:     undefined,
+      speedRatio:      undefined,
     }));
+
+    const total = whisperSentences.length;
+    const mid   = Math.ceil(total / 2);  // نقطة تقسيم الجمل إلى نصفين
 
     updateJob(jobId, {
       transcript,
       sentences: pendingSentences,
-      progress: `🔄 معالجة ${whisperSentences.length} جملة بالتوازي (${engineLabel})...`,
+      progress: `🔄 معالجة ${total} جملة (نصفين متوازيين) عبر ${engineLabel}...`,
     });
 
-    // ── Step 4: معالجة كل الجمل بالتوازي ───────────────────────────────────
-    let completedCount = 0;
+    // ── Step 4: تقسيم إلى نصفين ومعالجة كلاهما بالتوازي ──────────────────
+    // النصف الأول: الجمل [0 .. mid-1]
+    // النصف الثاني: الجمل [mid .. total-1]
+    // كلا النصفين يبدآن في نفس الوقت (Promise.all على المجموعة الكاملة)
+    // وداخل كل نصف تُعالج الجمل بالتوازي أيضاً.
+    const completedCountRef = { value: 0 };
 
-    await Promise.all(whisperSentences.map(async (ws, i) => {
-      try {
-        // Mark as translating
-        const j1 = getJob(jobId);
-        if (j1?.sentences) {
-          j1.sentences[i] = { ...j1.sentences[i], sentenceStatus: "translating" };
-          updateJob(jobId, { sentences: [...j1.sentences] });
-        }
+    const firstHalfIndices  = Array.from({ length: mid }, (_, k) => k);
+    const secondHalfIndices = Array.from({ length: total - mid }, (_, k) => k + mid);
 
-        const arabicText = await translateText(ws.text, translationEngine, jobId);
+    logger.info({ jobId, firstHalf: firstHalfIndices.length, secondHalf: secondHalfIndices.length },
+      "Split into two parallel halves");
 
-        // Mark as TTS
-        const j2 = getJob(jobId);
-        if (j2?.sentences) {
-          j2.sentences[i] = { ...j2.sentences[i], arabicText, sentenceStatus: "tts" };
-          updateJob(jobId, { sentences: [...j2.sentences] });
-        }
-
-        const ttsRaw   = join(tmpDir, `${jobId}-s${i}-raw.mp3`);
-        const ttsFinal = join(tmpDir, `${jobId}-s${i}-final.mp3`);
-
-        // Prepare text: convert numbers to Arabic words for proper TTS pronunciation
-        const ttsText = prepareTextForTTS(arabicText);
-
-        // TTS with up to 3 retries
-        let ttsOk = false;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            await synthesizeEdgeTTS(ttsText, voice, 1.0, ttsRaw);
-            if (existsSync(ttsRaw)) { ttsOk = true; break; }
-          } catch (ttsErr: any) {
-            logger.warn({ jobId, i, attempt, err: ttsErr?.message }, "TTS attempt failed");
-            if (attempt < 2) await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));
-          }
-        }
-        if (!ttsOk) throw new Error("فشل توليد الصوت بعد 3 محاولات");
-
-        const ttsDuration      = await getAudioDuration(ttsRaw);
-        if (ttsDuration <= 0) throw new Error("ملف الصوت فارغ");
-
-        const originalDuration = Math.max(0.1, ws.end - ws.start);
-        // Speed up if TTS is longer than window; never slow down below natural speed
-        const rawAtempo     = ttsDuration / originalDuration;
-        const clampedAtempo = Math.min(MAX_ATEMPO, Math.max(MIN_ATEMPO, rawAtempo));
-
-        logger.info({ jobId, i, originalDuration, ttsDuration, rawAtempo, clampedAtempo }, "Sentence atempo");
-
-        let usedPath = ttsRaw;
-        if (clampedAtempo > 1.04) {
-          try {
-            await applyAtempo(ttsRaw, clampedAtempo, ttsFinal);
-            if (existsSync(ttsFinal)) {
-              usedPath = ttsFinal;
-              try { await unlink(ttsRaw); } catch {}
-            }
-          } catch (atempoErr: any) {
-            logger.warn({ jobId, i, err: atempoErr?.message }, "atempo failed, using raw");
-          }
-        }
-
-        const finalDuration = await getAudioDuration(usedPath);
-        perSentenceMap.set(i, usedPath);
-        completedCount++;
-
-        // Mark sentence as completed with its individual audio URL
-        const j3 = getJob(jobId);
-        if (j3?.sentences) {
-          j3.sentences[i] = {
-            videoStart:     ws.start,
-            videoEnd:       ws.end,
-            arabicText,
-            audioStart:     0,
-            audioEnd:       finalDuration,
-            audioUrl:       `/api/translate/sentence-audio/${jobId}/${i}`,
-            audioDuration:  finalDuration,
-            sentenceStatus: "completed",
-          };
-          updateJob(jobId, {
-            sentences: [...j3.sentences],
-            progress:  `✅ ${completedCount}/${whisperSentences.length} جملة جاهزة`,
-          });
-        }
-
-      } catch (err: any) {
-        logger.warn({ jobId, i, err: err?.message }, "Sentence failed");
-        const j = getJob(jobId);
-        if (j?.sentences) {
-          j.sentences[i] = { ...j.sentences[i], sentenceStatus: "failed" };
-          updateJob(jobId, { sentences: [...j.sentences] });
-        }
-      }
-    }));
+    await Promise.all([
+      // النصف الأول
+      Promise.all(
+        firstHalfIndices.map(i =>
+          processSentence(jobId, whisperSentences[i], i, total, voice, translationEngine,
+            tmpDir, perSentenceMap, completedCountRef)
+        )
+      ),
+      // النصف الثاني
+      Promise.all(
+        secondHalfIndices.map(i =>
+          processSentence(jobId, whisperSentences[i], i, total, voice, translationEngine,
+            tmpDir, perSentenceMap, completedCountRef)
+        )
+      ),
+    ]);
 
     if (perSentenceMap.size === 0) throw new Error("فشل معالجة جميع الجمل");
 
@@ -577,20 +629,19 @@ export async function processVideoSegment(options: ProcessOptions): Promise<void
     const totalAudioDuration = finalSentences.reduce((sum, s) => sum + (s.audioDuration ?? 0), 0);
 
     updateJob(jobId, {
-      status:          "completed",
-      progress:        `✅ ${perSentenceMap.size}/${whisperSentences.length} جملة جاهزة للتشغيل`,
-      suggestedRate:   1.0,
+      status:           "completed",
+      progress:         `✅ ${perSentenceMap.size}/${total} جملة جاهزة للتشغيل`,
+      suggestedRate:    1.0,
       audioDurationSec: totalAudioDuration,
     });
 
-    logger.info({ jobId, ready: perSentenceMap.size, total: whisperSentences.length }, "Parallel processing complete");
+    logger.info({ jobId, ready: perSentenceMap.size, total }, "Parallel processing complete");
 
   } catch (err: any) {
     const msg = err?.message || "خطأ غير معروف";
     logger.error({ jobId, err: msg }, "Parallel processing failed");
     updateJob(jobId, { status: "failed", progress: `❌ ${msg}`, error: msg });
   } finally {
-    // Only delete the downloaded input — keep per-sentence finals for serving
     try { if (existsSync(audioInputPath)) await unlink(audioInputPath); } catch {}
   }
 }

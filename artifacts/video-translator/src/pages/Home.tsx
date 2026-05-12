@@ -30,14 +30,17 @@ type TranslationEngine = 'openai' | 'google' | 'pollinations';
 type SentenceStatus    = 'pending' | 'translating' | 'tts' | 'completed' | 'failed';
 
 interface StoredSentence {
-  videoStart:      number;
-  videoEnd:        number;
-  arabicText:      string;
-  audioStart:      number;
-  audioEnd:        number;
-  audioUrl?:       string;       // individual sentence audio file URL
-  audioDuration?:  number;       // duration of individual audio file
-  sentenceStatus?: SentenceStatus;
+  videoStart:       number;
+  videoEnd:         number;
+  arabicText:       string;
+  audioStart:       number;
+  audioEnd:         number;
+  audioUrl?:        string;
+  audioDuration?:   number;
+  sentenceStatus?:  SentenceStatus;
+  originalDuration?: number;
+  ttsDuration?:     number;
+  speedRatio?:      number;
 }
 
 interface SegJob {
@@ -169,6 +172,7 @@ export default function Home() {
   const [isWaitingForProcess, setIsWaitingForProcess]= useState(false);
   const [currentSentence,     setCurrentSentence]    = useState<string | null>(null);
   const [currentSentenceIdx,  setCurrentSentenceIdx] = useState<number>(-1);
+  const [currentSpeedInfo,    setCurrentSpeedInfo]   = useState<{ orig: number; tts: number; ratio: number } | null>(null);
   const [videoTitle,          setVideoTitle]         = useState<string | null>(null);
   const [showCookies,         setShowCookies]        = useState(false);
   const [cookieText,          setCookieText]         = useState('');
@@ -230,6 +234,11 @@ export default function Home() {
     const txt  = sent?.arabicText ?? null;
     currentSentTextRef.current = txt;
     setCurrentSentence(txt);
+    if (sent?.originalDuration && sent?.ttsDuration && sent?.speedRatio) {
+      setCurrentSpeedInfo({ orig: sent.originalDuration, tts: sent.ttsDuration, ratio: sent.speedRatio });
+    } else {
+      setCurrentSpeedInfo(null);
+    }
 
     // If same URL is already loaded, just seek and play
     const targetHref = new URL(audioUrl, window.location.href).href;
@@ -330,6 +339,7 @@ export default function Home() {
         currentSentTextRef.current  = null;
         setCurrentSentenceIdx(-1);
         setCurrentSentence(null);
+        setCurrentSpeedInfo(null);
         lastSeekCheckRef.current    = videoTime;
         lastVideoTimeRef.current    = videoTime;
         return;
@@ -451,6 +461,7 @@ export default function Home() {
           currentSentTextRef.current = null;
           setCurrentSentenceIdx(-1);
           setCurrentSentence(null);
+          setCurrentSpeedInfo(null);
         }
       }
 
@@ -634,6 +645,7 @@ export default function Home() {
     pendingNextSentRef.current  = -1;
     lastSeekCheckRef.current    = -1;
     setActiveSeg(-1);
+    setCurrentSpeedInfo(null);
   }, [stopSyncLoop]);
 
   useEffect(() => () => stopSyncLoop(), [stopSyncLoop]);
@@ -924,83 +936,100 @@ export default function Home() {
 
         <audio ref={audioRef} className="hidden" />
 
-        {/* Current Sentence Display */}
-        <AnimatePresence>
-          {isRunning && (
-            <motion.div
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 6 }}
-            >
-              <Card className="bg-slate-900/60 border-slate-700/60 p-4">
-                <div className="flex items-start gap-3">
-                  <div className="shrink-0 mt-0.5">
-                    <div className="w-7 h-7 rounded-full bg-violet-500/20 border border-violet-500/40 flex items-center justify-center">
-                      <BookOpen className="w-3.5 h-3.5 text-violet-400" />
-                    </div>
-                  </div>
-                  <div className="flex-1 min-h-[2.5rem] relative flex items-center overflow-hidden">
-                    <AnimatePresence>
-                      {currentSentence ? (
-                        <motion.p
-                          key={currentSentenceIdx}
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          exit={{ opacity: 0 }}
-                          transition={{ duration: 0.18, ease: 'easeInOut' }}
-                          style={{ position: 'absolute', width: '100%' }}
-                          className="text-white text-base leading-relaxed font-medium text-right"
-                        >
-                          {currentSentence}
-                        </motion.p>
-                      ) : (
-                        <motion.p
-                          key="waiting"
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          exit={{ opacity: 0 }}
-                          transition={{ duration: 0.18, ease: 'easeInOut' }}
-                          style={{ position: 'absolute', width: '100%' }}
-                          className="text-slate-500 text-sm text-right"
-                        >
-                          {isWaitingForProcess ? processingProgress || 'جاري التحضير...' : 'في انتظار بدء الكلام...'}
-                        </motion.p>
-                      )}
-                    </AnimatePresence>
-                  </div>
+        {/* Current Sentence Display — instant transitions, no animation flash */}
+        {isRunning && (
+          <Card className="bg-slate-900/60 border-slate-700/60 p-4">
+            <div className="flex items-start gap-3">
+              <div className="shrink-0 mt-0.5">
+                <div className="w-7 h-7 rounded-full bg-violet-500/20 border border-violet-500/40 flex items-center justify-center">
+                  <BookOpen className="w-3.5 h-3.5 text-violet-400" />
                 </div>
+              </div>
+              <div className="flex-1 min-h-[2.5rem] flex items-center">
+                {currentSentence ? (
+                  <p className="text-white text-base leading-relaxed font-medium text-right w-full">
+                    {currentSentence}
+                  </p>
+                ) : (
+                  <p className="text-slate-500 text-sm text-right w-full">
+                    {isWaitingForProcess ? processingProgress || 'جاري التحضير...' : 'في انتظار بدء الكلام...'}
+                  </p>
+                )}
+              </div>
+            </div>
 
-                {/* Sentence navigation */}
-                <div className="flex items-center justify-between mt-3 pt-3 border-t border-slate-700/50">
-                  <button
-                    onClick={() => jumpToSentence(-1)}
-                    disabled={currentSentenceIdx <= 0}
-                    className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-violet-300 transition-colors disabled:opacity-30 disabled:cursor-not-allowed px-2 py-1 rounded-md hover:bg-slate-800/60"
-                  >
-                    <SkipBack className="w-3.5 h-3.5" />
-                    السابقة
-                  </button>
-                  <span className="text-xs text-slate-600 font-mono">
-                    {currentSentenceIdx >= 0
-                      ? `${currentSentenceIdx + 1} / ${jobs.get(playingSegRef.current)?.sentences?.length ?? '?'}`
-                      : '—'}
+            {/* Speed comparison bar */}
+            {currentSpeedInfo && (
+              <div className="mt-3 pt-3 border-t border-slate-700/40">
+                <div className="flex items-center gap-2 text-[11px] text-slate-400 mb-1.5">
+                  <Clock className="w-3 h-3 text-violet-400 shrink-0" />
+                  <span>مقارنة السرعة</span>
+                  <span className={`mr-auto font-mono px-1.5 py-0.5 rounded text-[10px] ${
+                    currentSpeedInfo.ratio >= 1.8 ? 'bg-red-500/20 text-red-300' :
+                    currentSpeedInfo.ratio >= 1.4 ? 'bg-amber-500/20 text-amber-300' :
+                    'bg-emerald-500/20 text-emerald-300'
+                  }`}>
+                    ×{currentSpeedInfo.ratio.toFixed(2)}
                   </span>
-                  <button
-                    onClick={() => jumpToSentence(1)}
-                    disabled={(() => {
-                      const job = jobs.get(playingSegRef.current);
-                      return !job?.sentences || currentSentenceIdx >= job.sentences.length - 1;
-                    })()}
-                    className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-violet-300 transition-colors disabled:opacity-30 disabled:cursor-not-allowed px-2 py-1 rounded-md hover:bg-slate-800/60"
-                  >
-                    التالية
-                    <SkipForward className="w-3.5 h-3.5" />
-                  </button>
                 </div>
-              </Card>
-            </motion.div>
-          )}
-        </AnimatePresence>
+                <div className="grid grid-cols-2 gap-2 text-[10px]">
+                  <div className="bg-slate-800/60 rounded px-2 py-1.5 flex justify-between">
+                    <span className="text-slate-500">🎤 أصلي</span>
+                    <span className="text-slate-300 font-mono">{currentSpeedInfo.orig.toFixed(2)}ث</span>
+                  </div>
+                  <div className="bg-slate-800/60 rounded px-2 py-1.5 flex justify-between">
+                    <span className="text-slate-500">🔊 TTS</span>
+                    <span className="text-slate-300 font-mono">{currentSpeedInfo.tts.toFixed(2)}ث</span>
+                  </div>
+                </div>
+                {/* Visual speed bar */}
+                <div className="mt-1.5 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all ${
+                      currentSpeedInfo.ratio >= 1.8 ? 'bg-red-500' :
+                      currentSpeedInfo.ratio >= 1.4 ? 'bg-amber-500' :
+                      'bg-emerald-500'
+                    }`}
+                    style={{ width: `${Math.min(100, ((currentSpeedInfo.ratio - 1.0) / 1.1) * 100)}%` }}
+                  />
+                </div>
+                <div className="flex justify-between text-[9px] text-slate-600 mt-0.5 font-mono">
+                  <span>1.0×</span>
+                  <span>1.5×</span>
+                  <span>2.1×</span>
+                </div>
+              </div>
+            )}
+
+            {/* Sentence navigation */}
+            <div className="flex items-center justify-between mt-3 pt-3 border-t border-slate-700/50">
+              <button
+                onClick={() => jumpToSentence(-1)}
+                disabled={currentSentenceIdx <= 0}
+                className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-violet-300 transition-colors disabled:opacity-30 disabled:cursor-not-allowed px-2 py-1 rounded-md hover:bg-slate-800/60"
+              >
+                <SkipBack className="w-3.5 h-3.5" />
+                السابقة
+              </button>
+              <span className="text-xs text-slate-600 font-mono">
+                {currentSentenceIdx >= 0
+                  ? `${currentSentenceIdx + 1} / ${jobs.get(playingSegRef.current)?.sentences?.length ?? '?'}`
+                  : '—'}
+              </span>
+              <button
+                onClick={() => jumpToSentence(1)}
+                disabled={(() => {
+                  const job = jobs.get(playingSegRef.current);
+                  return !job?.sentences || currentSentenceIdx >= job.sentences.length - 1;
+                })()}
+                className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-violet-300 transition-colors disabled:opacity-30 disabled:cursor-not-allowed px-2 py-1 rounded-md hover:bg-slate-800/60"
+              >
+                التالية
+                <SkipForward className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </Card>
+        )}
 
         {/* Control Button */}
         {isValid && (ytReady || !!directVideoUrl) && (

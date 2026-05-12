@@ -12,6 +12,9 @@ export interface StoredSentence {
   audioUrl?: string;
   audioDuration?: number;
   sentenceStatus?: SentenceStatus;
+  originalDuration?: number;
+  ttsDuration?: number;
+  speedRatio?: number;
 }
 
 export interface Job {
