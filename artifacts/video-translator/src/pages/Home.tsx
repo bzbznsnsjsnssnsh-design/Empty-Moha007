@@ -138,8 +138,9 @@ export default function Home() {
 
   // ── refs ──────────────────────────────────────────────────────────────────
   const ytRef               = useRef<any>(null);
-  const videoRef            = useRef<HTMLVideoElement>(null); // HTML5 player for direct URLs
+  const videoRef            = useRef<HTMLVideoElement>(null);
   const audioRef            = useRef<HTMLAudioElement>(null);
+  const preloadRef          = useRef<HTMLAudioElement>(null); // preloads next sentence
   const jobsRef             = useRef<Map<number, SegJob>>(new Map());
   const activeSegRef        = useRef<number>(-1);
   const stopRequestedRef    = useRef(false);
@@ -148,7 +149,7 @@ export default function Home() {
   const lastRetryRef        = useRef<Map<number, number>>(new Map());
   const stepRef             = useRef<number>(SEGMENT_STEP);
   const lastVideoTimeRef    = useRef<number>(-1);
-  const lastSeekCheckRef    = useRef<number>(-1);  // for seek detection
+  const lastSeekCheckRef    = useRef<number>(-1);
   const playingSegRef       = useRef<number>(-1);
   const currentSentIdxRef    = useRef<number>(-1);
   const audioLoadedForSent   = useRef<number>(-1);
@@ -157,6 +158,7 @@ export default function Home() {
   const currentSentTextRef   = useRef<string | null>(null);
   const navGraceRef          = useRef<number>(0);
   const pendingCanplayRef   = useRef<(() => void) | null>(null);
+  const preloadTriggeredRef = useRef<string>(''); // tracks last preloaded URL
   const syncLoopRef         = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // ── state ─────────────────────────────────────────────────────────────────
@@ -211,9 +213,24 @@ export default function Home() {
     }
   }, []);
 
-  // ── Load a sentence's individual audio file and play from startTime ───────
-  // This replaces the old loadAudioForSeg + complex drift correction.
-  // With per-sentence audio files, each file starts at t=0 for the sentence.
+  // ── Preload next sentence into hidden preload element ─────────────────────
+  // Called while current sentence is still playing so the audio file is
+  // already buffered/cached when we actually need to play it → zero gap.
+  const preloadSentenceAudio = useCallback((seg: number, sentIdx: number) => {
+    const job  = jobsRef.current.get(seg);
+    const sent = job?.sentences?.[sentIdx];
+    if (!sent?.audioUrl || sent.sentenceStatus !== 'completed') return;
+    const el = preloadRef.current;
+    if (!el) return;
+    const target = new URL(sent.audioUrl, window.location.href).href;
+    if (preloadTriggeredRef.current === target) return; // already preloading
+    preloadTriggeredRef.current = target;
+    el.src = sent.audioUrl;
+    el.preload = 'auto';
+    el.load();
+  }, []);
+
+  // ── Load a sentence and play — checks preload cache for instant start ──────
   const loadSentenceAudio = useCallback((
     seg: number,
     sentIdx: number,
@@ -240,14 +257,37 @@ export default function Home() {
       setCurrentSpeedInfo(null);
     }
 
-    // If same URL is already loaded, just seek and play
     const targetHref = new URL(audioUrl, window.location.href).href;
-    if (audio.src === targetHref) {
+
+    // ── Case 1: same URL already in main player → seek & play instantly
+    if (audio.src === targetHref && !audio.ended) {
       audio.currentTime = startTime;
-      if (audio.paused && !audio.ended) audio.play().catch(() => {});
+      if (audio.paused) audio.play().catch(() => {});
+      // Preload the sentence after this one
+      preloadSentenceAudio(seg, sentIdx + 1);
       return;
     }
 
+    // ── Case 2: this URL was preloaded → audio is already in HTTP cache,
+    //    canplay fires almost immediately (browser reads from cache)
+    const preloadEl = preloadRef.current;
+    const preloadHref = preloadEl?.src ? new URL(preloadEl.src, window.location.href).href : '';
+    const isPreloaded = preloadHref === targetHref && !!preloadEl &&
+                        preloadEl.readyState >= 2; // HAVE_CURRENT_DATA or better
+
+    if (isPreloaded) {
+      // Copy preload element's buffered data by reassigning src — browser cache
+      // means this is instant (readyState ≥ 2 already)
+      audio.src = audioUrl;
+      audio.currentTime = startTime;
+      audio.play().catch(() => {});
+      // Clear preload tracking so next sentence can be queued
+      preloadTriggeredRef.current = '';
+      preloadSentenceAudio(seg, sentIdx + 1);
+      return;
+    }
+
+    // ── Case 3: not preloaded → load normally with canplay listener
     const onReady = () => {
       pendingCanplayRef.current = null;
       audio.currentTime = startTime;
@@ -257,7 +297,10 @@ export default function Home() {
     audio.addEventListener('canplay', onReady, { once: true });
     audio.src = audioUrl;
     audio.load();
-  }, [cancelPendingLoad]);
+
+    // Still preload the one after
+    preloadSentenceAudio(seg, sentIdx + 1);
+  }, [cancelPendingLoad, preloadSentenceAudio]);
 
   // ── Jump to next / previous sentence ─────────────────────────────────────
   // Much simpler than before: just swap audio file + seek video + nav grace.
@@ -432,21 +475,35 @@ export default function Home() {
         }
 
         // ── Real-time playbackRate: keep audio in sync with video ──────────
-        // Adjust audio.playbackRate proportionally to the gap between
-        // video progress and audio progress within the current sentence.
         if (audioActive && audio) {
           const sentInfo = job.sentences[audioLoadedForSent.current];
           if (sentInfo) {
             const videoProgress = Math.max(0, (videoTime - seg) - sentInfo.videoStart);
             const audioProgress = audio.currentTime;
-            const error = videoProgress - audioProgress; // + = video ahead, - = audio ahead
+            const error = videoProgress - audioProgress;
             if (Math.abs(error) > 0.08) {
-              const newRate = Math.max(0.65, Math.min(2.0, 1.0 + 0.45 * error));
+              const newRate = Math.max(0.65, Math.min(2.1, 1.0 + 0.5 * error));
               if (Math.abs((audio.playbackRate || 1.0) - newRate) > 0.04) {
                 audio.playbackRate = newRate;
               }
             } else if (Math.abs((audio.playbackRate || 1.0) - 1.0) > 0.04) {
-              audio.playbackRate = 1.0; // back to natural speed in dead zone
+              audio.playbackRate = 1.0;
+            }
+
+            // ── Proactive preload: when < 0.8s left, fetch next sentence ──
+            const timeLeft = (audio.duration || 0) - audio.currentTime;
+            if (timeLeft > 0 && timeLeft < 0.8) {
+              const nextIdx = audioLoadedForSent.current + 1;
+              if (nextIdx < job.sentences.length) {
+                preloadSentenceAudio(seg, nextIdx);
+              } else {
+                // Last sentence of this segment — preload first of next segment
+                const nextSeg = seg + stepRef.current;
+                const nextJob = jobsRef.current.get(nextSeg);
+                if (nextJob?.sentences?.[0]?.sentenceStatus === 'completed') {
+                  preloadSentenceAudio(nextSeg, 0);
+                }
+              }
             }
           }
         }
@@ -467,7 +524,7 @@ export default function Home() {
 
       lastVideoTimeRef.current = videoTime;
     }, 100);
-  }, [loadSentenceAudio]);
+  }, [loadSentenceAudio, preloadSentenceAudio]);
 
   const stopSyncLoop = useCallback(() => {
     if (syncLoopRef.current) { clearInterval(syncLoopRef.current); syncLoopRef.current = null; }
@@ -636,6 +693,8 @@ export default function Home() {
     if (videoRef.current) videoRef.current.pause();
     else if (ytRef.current) ytRef.current.pauseVideo();
     if (audioRef.current) { audioRef.current.pause(); audioRef.current.playbackRate = 1.0; audioRef.current.src = ''; }
+    if (preloadRef.current) { preloadRef.current.src = ''; }
+    preloadTriggeredRef.current = '';
     activeSegRef.current        = -1;
     playingSegRef.current       = -1;
     currentSentIdxRef.current   = -1;
@@ -689,10 +748,10 @@ export default function Home() {
         const next = job.sentences[nextIdx];
         if (next?.audioUrl && next.sentenceStatus === 'completed') {
           loadSentenceAudio(seg, nextIdx, next.audioUrl, 0);
+          // Eagerly preload the sentence after next (N+2)
+          preloadSentenceAudio(seg, nextIdx + 1);
         } else {
-          // Sentence not ready yet — store pending index so sync loop loads it when ready
           pendingNextSentRef.current = nextIdx;
-          // Update display text if available while waiting
           if (next?.arabicText && next.arabicText !== currentSentTextRef.current) {
             currentSentTextRef.current = next.arabicText;
             setCurrentSentence(next.arabicText);
@@ -709,15 +768,16 @@ export default function Home() {
         const first = nextJob.sentences[0];
         if (first?.audioUrl && first.sentenceStatus === 'completed') {
           loadSentenceAudio(nextSeg, 0, first.audioUrl, 0);
+          preloadSentenceAudio(nextSeg, 1); // preload 2nd sentence of next segment
         } else {
-          pendingNextSentRef.current = 0; // signal sync loop to load first sentence of next seg
+          pendingNextSentRef.current = 0;
         }
       }
     };
 
     audio.addEventListener('ended', onEnded);
     return () => audio.removeEventListener('ended', onEnded);
-  }, [loadSentenceAudio]);
+  }, [loadSentenceAudio, preloadSentenceAudio]);
 
   const handleSaveCookies = async () => {
     if (!cookieText.trim()) return;
@@ -935,6 +995,7 @@ export default function Home() {
         )}
 
         <audio ref={audioRef} className="hidden" />
+        <audio ref={preloadRef} className="hidden" preload="auto" />
 
         {/* Current Sentence Display — instant transitions, no animation flash */}
         {isRunning && (
